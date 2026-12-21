@@ -1,127 +1,74 @@
 #include "Shrinker.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-//#include "lzf.h"
-//#include "lz4.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <vector>
 
-#define MB 1048576
-#define KB 1024
-#define BLOCK_SIZE (1*MB)
+constexpr int block_size = 1 << 20;
 
-int main(int argc,char *argv[])
-{
-    int methods = 0;
-    if (argc<4)
-    {
-        printf("Shinker Fast&Light Compression Demo by fusiyuan2010@gmail.com\n");
-        printf("usage:\n");
-        printf("\tcompress:    %s c original_file compressed_file\n", argv[0]);
-        printf("\tdecompress:  %s d compressed_file original_file\n", argv[0]);
-        return -1;
-    }
+#ifdef COMPARE_LZ4
+#include <lz4.h>
+constexpr int capacity = LZ4_COMPRESSBOUND(block_size);
+#else
+constexpr int capacity = block_size;
+#endif
 
-    char *src=(char*)malloc(BLOCK_SIZE);
-    char *dst=(char*)malloc(BLOCK_SIZE + (BLOCK_SIZE >> 6));
-
-    FILE *fin=fopen(argv[2],"rb");
-    FILE *fout=fopen(argv[3],"wb");
-    if (fin==NULL || fout==NULL)
-        return -1;
-
-    long long in_total = 0, out_total = 0;
-
-
-    if (argv[1][1] != 0) methods = argv[1][1] - '0';
-    if (argv[1][0]=='c' || argv[1][0]=='C')
-    {
-        long long size;
-        while((size=fread(src,1,BLOCK_SIZE,fin))>0)
-        {
-            long long outsize;
-            switch(methods)
-            {
-            case 0:
-                outsize = shrinker_compress(src,dst,size);
-                break;
-            case 1:
-                //outsize = lzf_compress(src, size, dst, size - 1);
-                break;
-            case 2:
-                //outsize = LZ4_compress(src, dst, size);
-                break;
-            default:
-                outsize = shrinker_compress(src,dst,size);
-                outsize = size;
-                break;
+static bool process(FILE *in, FILE *out, bool compress) {
+    std::vector<char> src(block_size), dst(capacity);
+    // The original demo writes two native 64-bit lengths per block.
+    std::uint64_t header[2];
+    auto &[stored, original] = header;
+    for (;;) {
+        const char *data = src.data();
+        if (compress) {
+            original = std::fread(src.data(), 1, block_size, in);
+            if (!original) return !std::ferror(in);
+            int n = shrinker_compress(src.data(), dst.data(), static_cast<int>(original));
+            stored = n < 0 ? original : n;
+            if (n > 0) data = dst.data();
+            if (std::fwrite(header, 1, sizeof header, out) != sizeof header) return false;
+        } else {
+            auto count = std::fread(header, 1, sizeof header, in);
+            if (!count) return !std::ferror(in);
+            if (count != sizeof header || !stored || stored > original || original > block_size)
+                return false;
+            if (std::fread(src.data(), 1, stored, in) != stored) return false;
+            if (stored != original) {
+                int n = shrinker_decompress_safe(src.data(), static_cast<int>(stored), dst.data(),
+                                                 static_cast<int>(original));
+                if (n < 0) return false;
+                data = dst.data();
             }
-            if (outsize < 0 || outsize >= size)
-            {
-                outsize = size;
-                fwrite(&size,8,1,fout);
-                fwrite(&size,8,1,fout);
-                fwrite(src,1,size,fout);
-            }
-            else
-            {
-                fwrite(&outsize,8,1,fout);
-                fwrite(&size,8,1,fout);
-                fwrite(dst,1,outsize,fout);
-            }
-            in_total += size;
-            out_total += outsize;
-            printf("\r%lld  =>  %lld", in_total, out_total);
         }
-
+        auto len = compress ? stored : original;
+        if (std::fwrite(data, 1, len, out) != len) return false;
     }
-    else if (argv[1][0]=='d' || argv[1][0]=='D')
-    {
-        long long size;
-        long long readsize;
-        long long srcsize;
-        while((size=fread(&readsize,8,1,fin))>0)
-        {
-            fread(&srcsize,8, 1,fin);
-            fread(src,1,readsize,fin);
-            int outsize;
-            if (readsize == srcsize) {
-                fwrite(src,1,readsize,fout);
-            }
-            else {
-            switch(methods)
-            {
-            case 0:
-                outsize = shrinker_decompress(src,dst,srcsize);
-                outsize = srcsize;
-                break;
-            case 1:
-                //outsize = lzf_decompress(src, MB, dst, srcsize);
-                outsize = srcsize;
-                break;
-            case 2:
-                //outsize = LZ4_uncompress(src, dst, srcsize);
-                outsize = srcsize;
-                break;
-            default:
-                outsize = shrinker_decompress(src,dst,srcsize);
-                outsize = srcsize;
-                break;
-            }
-            fwrite(dst,1,outsize,fout);
-            }
-            in_total += readsize;
-            out_total += srcsize;
-            printf("\r%lld  =>  %lld", in_total, out_total);
-        }
-    }
-    else 
-        return -1;
-    printf("\n");
+}
 
-    fclose(fin);
-    fclose(fout);
-    free(src);
-    free(dst);
+int main(int argc, char **argv) {
+    if (argc != 4 || std::strlen(argv[1]) != 1 || !std::strchr("cCdD", *argv[1])) {
+        std::fprintf(stderr, "Usage: %s c|d input output\n", argv[0]);
+        return 1;
+    }
+    std::error_code error;
+    if (std::filesystem::equivalent(argv[2], argv[3], error)) {
+        std::fprintf(stderr, "Input and output are the same file.\n");
+        return 1;
+    }
+    FILE *in = std::fopen(argv[2], "rb");
+    FILE *out = in ? std::fopen(argv[3], "wb") : nullptr;
+    if (!out) {
+        std::perror(in ? argv[3] : argv[2]);
+        if (in) std::fclose(in);
+        return 1;
+    }
+    bool ok = process(in, out, *argv[1] == 'c' || *argv[1] == 'C');
+    std::fclose(in);
+    if (std::fclose(out) || !ok) {
+        std::fprintf(stderr, "Invalid archive or file I/O error.\n");
+        return 1;
+    }
     return 0;
 }

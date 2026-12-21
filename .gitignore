@@ -1,0 +1,5 @@
+*.o
+/bench
+/shrinker
+/check
+*.dSYM/

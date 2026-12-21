@@ -1,208 +1,212 @@
 #include "Shrinker.h"
 
-#include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
-#if defined(_MSC_VER)
-typedef unsigned __int8 u8;
-typedef unsigned __int16 u16;
-typedef unsigned __int32 u32;
-typedef unsigned __int64 u64;
-#else
-#include <stdint.h>
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
+enum { HASH_BITS = 15, MIN_MATCH = 4, MAX_SIZE = 1 << 27 };
+
+static inline uint64_t load64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
 #endif
-
-//the code from LZ4
-#if (GCC_VERSION >= 302) || (__INTEL_COMPILER >= 800) || defined(__clang__)
-# define expect(expr,value)    (__builtin_expect ((expr),(value)) )
-#else
-# define expect(expr,value)    (expr)
-#endif
-#define likely(expr)     expect((expr) != 0, 1)
-#define unlikely(expr)   expect((expr) != 0, 0)
-////////////////////
-
-#define HASH_BITS 15
-#define HASH(a) ((a*21788233) >> (32 - HASH_BITS))
-#define MINMATCH 4
-
-#include <limits.h>
-#if ULONG_MAX == UINT_MAX //32bit
-#define MEMCPY_NOOVERLAP(a, b, c) do{do{memcpy(a, b, 4);a+=4;b+=4;}while(b<c);a-=(b-c);b=c;}while(0)
-#define MEMCPY_NOOVERLAP_NOSURPASS(a, b, c) do{c-=4;while(b<c){memcpy(a, b, 4);a+=4;b+=4;}c+=4;while(b<c)*a++=*b++;}while(0)
-#define MEMCPY(a, b, c) do{if (likely(a>b+4)) MEMCPY_NOOVERLAP(a, b, c); else while(b<c) *a++=*b++;}while(0)
-#else
-#define MEMCPY_NOOVERLAP(a, b, c) do{do{memcpy(a, b, 8);a+=8;b+=8;}while(b<c);a-=(b-c);b=c;}while(0)
-#define MEMCPY_NOOVERLAP_NOSURPASS(a, b, c) do{c-=8;while(b<c){memcpy(a, b, 8);a+=8;b+=8;}c+=8;while(b<c)*a++=*b++;}while(0)
-#define MEMCPY(a, b, c) do{if (likely(a>b+8)) MEMCPY_NOOVERLAP(a, b, c); else while(b<c) *a++=*b++;}while(0)
-#endif
-
-inline u16 unaligned_load_u16(void* ptr)
-{
-  u16 tempU16;
-  memcpy(&tempU16, ptr, 2);
-  return tempU16;
+    return v;
 }
 
-inline u32 unaligned_load_u32(void* ptr)
-{
-  u32 tempU32;
-  memcpy(&tempU32, ptr, 4);
-  return tempU32;
+// Hash six bytes, but verify the four bytes required by the format.
+static inline unsigned hash(uint64_t v) {
+    return ((v << 16) * 11400714785074694791ULL) >> (64 - HASH_BITS);
 }
 
-int shrinker_compress(void *in, void *out, int size)
-{
-    u32* ht = (u32*)malloc((1 << HASH_BITS)*4);
-    u8 *src = (u8*)in, *dst = (u8*)out;
-    u8 *src_end = src + size - MINMATCH - 8;
-    u8 *dst_end = dst + size - MINMATCH - 8;
-    u8 *p_last_lit = src;
-    u32 cur_hash, len, match_dist;
-    u8 flag, *pflag, cache;
+static inline void remember(uint16_t *table, const uint8_t *src, unsigned pos) {
+    table[hash(load64(src + pos))] = (uint16_t)pos;
+}
 
-    if (size < 32 || size > (1 << 27) - 1)
-    {
-        free(ht);
-        return -1;
+static inline unsigned extend(const uint8_t *p, unsigned distance, unsigned limit) {
+    unsigned n = 0;
+    const uint8_t *match = p - distance;
+#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (n + 8 <= limit) {
+        uint64_t diff = load64(p + n) ^ load64(match + n);
+        if (diff) return n + (unsigned)__builtin_ctzll(diff) / 8;
+        n += 8;
     }
-    memset(ht, 0, (1 << HASH_BITS)*4);
+#endif
+    while (n < limit && p[n] == match[n]) ++n;
+    return n;
+}
 
-    while(likely(src < src_end) && likely(dst < dst_end))
-    {
-        u32 u32val, distance = src - (u8*)in;
-        u8 *pfind, *pcur;
-        pcur = src;
-        u32val = unaligned_load_u32(pcur);
-        cur_hash = HASH(u32val);
-        cache = ht[cur_hash] >> 27;
-        pfind = (u8*)in + (ht[cur_hash] & 0x07ffffff);
-        ht[cur_hash] = distance|(*src<<27);
+static inline uint8_t *put_length(uint8_t *dst, unsigned n) {
+    while (n >= 255) {
+        *dst++ = 255;
+        n -= 255;
+    }
+    *dst++ = (uint8_t)n;
+    return dst;
+}
 
-        if (unlikely(cache == (*pcur & 0x1f))
-            && pfind + 0xffff >= (u8*)pcur
-            && pfind < pcur
-            && unaligned_load_u32(pfind) == unaligned_load_u32(pcur))
-        {  
-            pfind += 4; pcur += 4;
-            while(likely(pcur < src_end) && unaligned_load_u32(pfind) == unaligned_load_u32(pcur))
-            { pfind += 4; pcur += 4;}
-            if (likely(pcur < src_end))
-            if (unaligned_load_u16(pfind) == unaligned_load_u16(pcur)) {pfind += 2; pcur += 2;}
-            if (*pfind == *pcur) {pfind++; pcur++;}
+int shrinker_compress(const void *in, void *out, int size) {
+    if (size < 32 || size >= MAX_SIZE) return -1;
+    const uint8_t *src = in;
+    uint8_t *dst = out;
+    uint16_t table[1 << HASH_BITS] = {0};
+    unsigned anchor = 0, pos = 1, misses = 0;
+    const unsigned capacity = (unsigned)size;
+    const unsigned limit = capacity - 8;
 
-            pflag = dst++;
-            len = src - p_last_lit;
-            if (likely(len < 7)) flag = len << 5;
-            else {
-                len -= 7;flag = (7<<5);
-                while (len >= 255) { *dst++ = 255;len-= 255;}
-                *dst++ = len;
-            }
-
-            len = pcur - src  - MINMATCH;
-            if (likely(len < 15))  flag |= len;
-            else {
-                len -= 15; flag |= 15;
-                while (len >= 255) { *dst++ = 255;len -= 255;}
-                *dst++ = len;
-            }
-            match_dist = pcur - pfind - 1;
-            *pflag = flag;
-            *dst++ = match_dist & 0xff;
-            if (match_dist > 0xff) {
-                *pflag |= 0x10;
-                *dst++ = match_dist >> 8;
-            }
-            MEMCPY_NOOVERLAP(dst, p_last_lit, src);
-
-            u32val = unaligned_load_u32(src+1); ht[HASH(u32val)] = (src - (u8*)in + 1)|(*(src+1)<<27);
-            u32val = unaligned_load_u32(src+3); ht[HASH(u32val)] = (src - (u8*)in + 3)|(*(src+3)<<27);
-            p_last_lit = src = pcur;
+    while (pos + MIN_MATCH < limit) {
+        uint64_t word = load64(src + pos);
+        unsigned slot = hash(word);
+        // A wrapped position is still a candidate within the 64 KiB window.
+        unsigned distance = (uint16_t)(pos - table[slot]);
+        table[slot] = (uint16_t)pos;
+        if (!distance || (uint32_t)load64(src + pos - distance) != (uint32_t)word) {
+            // Increase the stride after each run of 64 misses.
+            pos += 1 + (misses++ >> 6);
             continue;
         }
-        src++;
+        misses = 0;
+        unsigned lit = pos - anchor;
+        unsigned extra = extend(src + pos + MIN_MATCH, distance, limit - pos - MIN_MATCH);
+        unsigned off = distance - 1;
+        // Reserve the header, length extensions and one fixed-width literal copy.
+        unsigned space = capacity - (unsigned)(dst - (uint8_t *)out);
+        if (space < lit + lit / 255 + extra / 255 + 12) return -1;
+        unsigned token = (lit < 7 ? lit : 7) << 5;
+        if (off > 255) token |= 0x10;
+        *dst++ = (uint8_t)(token | (extra < 15 ? extra : 15));
+        if (lit >= 7) dst = put_length(dst, lit - 7);
+        if (extra >= 15) dst = put_length(dst, extra - 15);
+        dst[0] = (uint8_t)off;
+        dst[1] = (uint8_t)(off >> 8);
+        dst += 1 + (off > 255);
+        if (lit <= 8)
+            memcpy(dst, src + anchor, 8);
+        else
+            memcpy(dst, src + anchor, lit);
+        dst += lit;
+
+        // Index both ends without scanning the whole match.
+        for (unsigned i = 1; i < MIN_MATCH; ++i) remember(table, src, pos + i);
+        pos += MIN_MATCH + extra;
+        for (unsigned i = MIN_MATCH - 1; i; --i) remember(table, src, pos - i);
+        anchor = pos;
     }
 
-    if (dst - (u8*)out + 3 >= src - (u8*)in)
-    {
-        free(ht);
-        return -1;
-    }
-    src = (u8*)in + size;
-    pflag = dst++;
-    len = src - p_last_lit;
-    if (likely(len < 7)) 
-        flag = len << 5;
-    else {
-        len -= 7; flag = (7<<5);
-        while (len >= 255) { *dst++ = 255; len -= 255;}
-        *dst++ = len;
-    }
-
-    flag |= 0x10; // any number
-    *pflag = flag;
-    *dst++ = 0xff; *dst++ = 0xff;
-    MEMCPY_NOOVERLAP_NOSURPASS(dst, p_last_lit, src);
-
-    free(ht);
-    if (dst > dst_end) return -1;
-    else return dst - (u8*)out;
+    // Leave at least eight literals for the original decoder's wide copies.
+    unsigned tail = capacity - anchor;
+    if (dst - (uint8_t *)out + tail + 4 + (tail - 7) / 255 >= size) return -1;
+    *dst++ = 0xf0;
+    dst = put_length(dst, tail - 7);
+    *dst++ = 0xff;
+    *dst++ = 0xff;
+    memcpy(dst, src + anchor, tail);
+    return (int)(dst - (uint8_t *)out + tail);
 }
 
+static inline int get_length(const uint8_t **src, const uint8_t *end, unsigned *len) {
+    unsigned byte;
+    do {
+        if (*src == end || *len >= MAX_SIZE) return 0;
+        byte = *(*src)++;
+        *len += byte;
+    } while (byte == 255);
+    return 1;
+}
 
-
-int shrinker_decompress(void *in, void *out, int size)
-{
-    u8 *src = (u8*)in, *dst = (u8*)out;
-    u8 *end = dst + size;
-    u8 *pcpy, *pend;
-    u8 flag, long_dist;
-    u32 literal_len;
-    u32 match_len, match_dist;
-
-    for(;;) {
-        flag = *src++;
-        literal_len = flag >> 5;
-        match_len = flag & 0xf;
-        long_dist = flag & 0x10;
-
-        if (unlikely(literal_len == 7)) {
-            while((flag = *src++) == 255)
-                literal_len += 255;
-            literal_len += flag;
+static inline void copy_match(uint8_t *dst, unsigned distance, unsigned n) {
+    const uint8_t *from = dst - distance;
+    if (distance == 1) {
+        memset(dst, *from, n);
+    } else {
+        // Each copy doubles the non-overlapping prefix available to the next.
+        while (distance < n) {
+            memcpy(dst, from, distance);
+            dst += distance;
+            n -= distance;
+            distance *= 2;
         }
+        memcpy(dst, from, n);
+    }
+}
 
-        if (unlikely(match_len == 15)) {
-            while((flag = *src++) == 255)
-                match_len += 255;
-            match_len += flag;
-        }
+static inline unsigned offset(const uint8_t *src, unsigned wide) {
+    unsigned value = src[0] | ((unsigned)src[1] << 8);
+    return wide ? value : value & 255;
+}
 
-        match_dist = *src++;
-        if (long_dist) 
-        {
-            match_dist |= ((*src++) << 8);
-            if (unlikely(match_dist == 0xffff)) {
-                pend = src + literal_len;
-                if (unlikely(dst + literal_len > end)) return -1;
-                MEMCPY_NOOVERLAP_NOSURPASS(dst, src, pend);
-                break;
+// Two separate copies allow the second half to reuse the first at distance 8.
+static inline void copy16(uint8_t *dst, const uint8_t *from) {
+    memcpy(dst, from, 8);
+    memcpy(dst + 8, from + 8, 8);
+}
+
+static inline int decode(const uint8_t *src, const uint8_t *end, uint8_t *out, int size) {
+    if (size < 1 || size >= MAX_SIZE) return -1;
+    uint8_t *dst = out;
+    uint8_t *stop = out + size;
+    for (;;) {
+        if (src == end) return -1;
+        unsigned token = *src++;
+        unsigned lit = token >> 5;
+        unsigned extra = token & 15;
+        unsigned wide = (token >> 4) & 1;
+        // No length extensions: at most 6 literals and 18 match bytes.
+        if (lit != 7 && extra != 15 && stop - dst >= 24 && (!end || end - src >= 10)) {
+            unsigned off = offset(src, wide);
+            src += 1 + wide;
+            memcpy(dst, src, 8);
+            src += lit;
+            dst += lit;
+            if (off == 65535 || off >= (unsigned)(dst - out)) return -1;
+            const uint8_t *from = dst - off - 1;
+            if (off >= 7) {
+                copy16(dst, from);
+                memcpy(dst + 16, from + 16, 2);
+            } else {
+                copy_match(dst, off + 1, extra + MIN_MATCH);
             }
+            dst += extra + MIN_MATCH;
+            continue;
         }
 
-        pend = src + literal_len;
-        if (unlikely(dst + literal_len > end)) return -1;
-        MEMCPY_NOOVERLAP(dst, src, pend);
-        pcpy = dst - match_dist - 1;
-        pend = pcpy + match_len + MINMATCH;
-        if (unlikely(pcpy < (u8*)out || dst + match_len + MINMATCH > end)) return -1;
-        MEMCPY(dst, pcpy, pend);
+        if (lit == 7 && !get_length(&src, end, &lit)) return -1;
+        if (extra == 15 && !get_length(&src, end, &extra)) return -1;
+        if ((end && (end - src < 2 || end - src < lit + 1 + wide)) || stop - dst < lit) return -1;
+        unsigned off = offset(src, wide);
+        src += 1 + wide;
+        if (off == 65535) {
+            if (stop - dst != lit || (end && end - src != lit)) return -1;
+            memcpy(dst, src, lit);
+            return size;
+        }
+        if (stop - dst < lit + extra + MIN_MATCH || off >= (unsigned)(dst - out) + lit) return -1;
+        // Trusted streams from either encoder end with at least 12 bytes.
+        if (lit <= 16 && stop - dst >= 16 && (end ? end - src >= 16 : lit >= 4))
+            memcpy(dst, src, 16);
+        else
+            memcpy(dst, src, lit);
+        src += lit;
+        dst += lit;
+        unsigned len = extra + MIN_MATCH;
+        if (off >= 7 && stop - dst >= len + 15) {
+            const uint8_t *from = dst - off - 1;
+            unsigned i = 0;
+            do {
+                copy16(dst + i, from + i);
+                i += 16;
+            } while (i < len);
+        } else {
+            copy_match(dst, off + 1, len);
+        }
+        dst += len;
     }
-    return dst - (u8*)out;
 }
 
+int shrinker_decompress(const void *in, void *out, int size) { return decode(in, NULL, out, size); }
+
+int shrinker_decompress_safe(const void *in, int compressed_size, void *out, int size) {
+    if (compressed_size <= 0) return -1;
+    return decode(in, (const uint8_t *)in + compressed_size, out, size);
+}

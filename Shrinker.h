@@ -1,39 +1,23 @@
-#ifndef _DATA_SHRINKER_H_
-#define _DATA_SHRINKER_H_
+#ifndef DATA_SHRINKER_H
+#define DATA_SHRINKER_H
 
-#if defined (__cplusplus)
+#ifdef __cplusplus
 extern "C" {
 #endif
 
-int shrinker_compress(void *in, void *out, int size);
-/*
-in:     inbuf --- source data
-out:    outbuf --- compressed data to place in
-size:   inbuf size
-        
+// Input and output must not overlap. Output capacity must be at least size.
+// Compresses 32 bytes to just under 128 MiB. Returns -1 if the block won't shrink
+// or the size is unsupported. Store the input verbatim in that case.
+int shrinker_compress(const void *in, void *out, int size);
 
- ******* IMPORTAT *******:
-        the outbuf's size MUST equal or greater than that of inbuf
-        if size < 32 or size >= 128 MB the function will refuse to run and returns -1
+// Decode a known-good block. Returns the original size on success.
+// Use the bounded version below for files or any untrusted input.
+int shrinker_decompress(const void *in, void *out, int size);
 
-return value:
-    positive integer means compress success and it's the size of compressed data,
-    or -1 means compress failed which mostly means the data is uncompressable
-*/
+// Both sizes must be exact. Returns size on success, -1 on invalid input.
+int shrinker_decompress_safe(const void *in, int compressed_size, void *out, int size);
 
-int shrinker_decompress(void *in, void *out, int size);
-/*
-in:     inbuf --- compressed data
-out:    outbuf --- decompressed data to place in
-size:   decompressed(original) data size should be
-
-return value:
-    positive integer means decompress success and it's the sizeof decompressed data,
-    which should be equal to size.
-    or -1 means decompress failed
-*/
-
-#if defined (__cplusplus)
+#ifdef __cplusplus
 }
 #endif
 
